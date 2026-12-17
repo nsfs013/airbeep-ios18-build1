@@ -1,0 +1,152 @@
+name: Build iOS 18 IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "官方仓库的 tag 或分支"
+        required: false
+        default: "v3.0.8"
+        type: string
+      max_inodes:
+        description: "inode 扫描上限（上游默认 1200000）"
+        required: false
+        default: "1200000"
+        type: string
+      budget_seconds:
+        description: "扫描时间预算（秒）"
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Show toolchain
+        run: |
+          echo "macOS: $(sw_vers -productVersion)"
+          xcodebuild -version
+          xcodebuild -showsdks 2>/dev/null | grep -i "iphone" || true
+
+      - name: Clone upstream AirBeep
+        run: |
+          git clone --depth 1 --branch "${{ inputs.ref }}" \
+            https://github.com/LinkPass888/AirBeep.git source
+          cd source
+          echo "Checked out: $(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)"
+
+      - name: Apply iOS 18 patch
+        run: |
+          cd source
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          max_inodes = "${{ inputs.max_inodes }}".strip() or "1200000"
+          budget = "${{ inputs.budget_seconds }}".strip() or "10"
+          changed = []
+
+          p = pathlib.Path("airbeep/SystemCompatibility.swift")
+          s = p.read_text()
+          before = s
+          s = s.replace("majorVersion >= 26", "majorVersion >= 18")
+          s = s.replace("iOS/iPadOS 26.0–27.3 RC", "iOS/iPadOS 18.0–27.3 RC")
+          if s != before:
+              p.write_text(s)
+              changed.append("SystemCompatibility.swift")
+
+          p = pathlib.Path("airbeep/Exploit/Hotd0gShim.m")
+          s = p.read_text()
+          old = "            for (unsigned long long inode = 1; inode <= 65536; inode++) {"
+          new = (
+              "            NSDate *started = [NSDate date];\n"
+              f"            const unsigned long long kMaxInodes = {max_inodes};\n"
+              f"            const NSTimeInterval kBudgetSeconds = {budget}.0;\n"
+              "            for (unsigned long long inode = 1; inode <= kMaxInodes; inode++) {\n"
+              "                if (-[started timeIntervalSinceNow] > kBudgetSeconds) break;"
+          )
+          if old in s:
+              s = s.replace(old, new)
+              p.write_text(s)
+              changed.append("Hotd0gShim.m (sweep widened)")
+          else:
+              sys.exit("ERROR: 未找到扫描循环，源码结构已变")
+
+          p = pathlib.Path("airbeep.xcodeproj/project.pbxproj")
+          s = p.read_text()
+          n = s.count("IPHONEOS_DEPLOYMENT_TARGET = 26.0;")
+          if n:
+              p.write_text(s.replace("IPHONEOS_DEPLOYMENT_TARGET = 26.0;",
+                                     "IPHONEOS_DEPLOYMENT_TARGET = 18.0;"))
+              changed.append(f"project.pbxproj ({n} targets)")
+
+          for loc in ("airbeep/zh-Hans.lproj/Localizable.strings",
+                      "airbeep/en.lproj/Localizable.strings"):
+              p = pathlib.Path(loc)
+              if p.exists() and "iOS/iPadOS 26.0–27.3 RC" in p.read_text():
+                  p.write_text(p.read_text().replace("iOS/iPadOS 26.0–27.3 RC",
+                                                     "iOS/iPadOS 18.0–27.3 RC"))
+                  changed.append(loc)
+
+          print("=== 已修改 ===")
+          for c in changed:
+              print(" -", c)
+          if not changed:
+              sys.exit("ERROR: 补丁未生效")
+          PYEOF
+
+      - name: Verify patch
+        run: |
+          cd source
+          grep -n "majorVersion >=" airbeep/SystemCompatibility.swift
+          grep -n "kMaxInodes\|kBudgetSeconds" airbeep/Exploit/Hotd0gShim.m
+          echo "部署目标 18.0 数量: $(grep -c 'IPHONEOS_DEPLOYMENT_TARGET = 18.0;' airbeep.xcodeproj/project.pbxproj)"
+          if grep -q "majorVersion >= 26" airbeep/SystemCompatibility.swift; then exit 1; fi
+          if grep -q "inode <= 65536" airbeep/Exploit/Hotd0gShim.m; then exit 1; fi
+          echo "OK: 补丁已生效"
+
+      - name: Build unsigned archive
+        run: |
+          cd source
+          VERSION=$(sed -n 's/.*MARKETING_VERSION = \([^;]*\);/\1/p' \
+            airbeep.xcodeproj/project.pbxproj | head -n 1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          xcodebuild archive \
+            -project airbeep.xcodeproj \
+            -scheme airbeep \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/airbeep.xcarchive" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            | tee build.log | tail -60
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/airbeep.xcarchive/Products/Applications/airbeep.app" \
+            "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry "airbeep-v${VERSION}-ios18-unsigned.ipa" Payload
+          ls -la "airbeep-v${VERSION}-ios18-unsigned.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: airbeep-v${{ env.VERSION }}-ios18-unsigned
+          path: ${{ runner.temp }}/airbeep-v${{ env.VERSION }}-ios18-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: source/build.log
+          if-no-files-found: ignore
+          retention-days: 7
