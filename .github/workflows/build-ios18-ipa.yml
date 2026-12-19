@@ -1,195 +1,72 @@
-name: Build iOS 18 IPA
+name: Build AirBeep v3.0.8 unsigned IPA (iOS18 patch)
 
-# 一键云构建：拉取官方 AirBeep v3.0.8 → 自动打 iOS 18 补丁 → 构建 unsigned IPA
-#
-# 根因说明：官方 3.0.6 把系统要求提到 iOS 26.0，原因是移植版 hotd0g 的
-# inode 扫描上限只有 65536，而 iOS 18 给 /private/var/mobile/Library 分配的
-# inode 号高于该范围，导致 LocalStorage 的 fid=<inode> 授权无法建立。
-# 上游 hotd0g 扫描 120 万 inode 且无版本门槛，本 workflow 把扫描范围对齐上游。
-
+# 三种触发方式：
+#   1. 手动：在 Actions 页面点 "Run workflow"（最常用）
+#   2. push 到 main：改代码后自动构建
+#   3. push v* tag：构建并同时发布 Release
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "官方仓库的 tag 或分支"
-        required: false
-        default: "v3.0.8"
-        type: string
-      max_inodes:
-        description: "inode 扫描上限（上游默认 1200000）"
-        required: false
-        default: "1200000"
-        type: string
-      budget_seconds:
-        description: "扫描时间预算（秒）"
-        required: false
-        default: "10"
-        type: string
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    # 只改文档/许可不触发构建；注意不要忽略 .github/**，
+    # 否则本文件自身的改动不会触发 push 构建。
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+      - "scripts/**"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: airbeep-ios18-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    # 官方 workflow 用的是私有 runner 标签 xcode-27，fork 后不可用，
-    # 这里改用 GitHub 公开的 macOS runner。
-    runs-on: macos-latest
-    timeout-minutes: 45
+    runs-on: xcode-27          # 复用之前能跑通的 Xcode 27 runner
+    timeout-minutes: 30
 
     steps:
-      - name: Show runner environment
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.0"
+
+      - name: Read version & verify iOS18 patch
         run: |
-          echo "macOS: $(sw_vers -productVersion)"
-          echo "Xcode: $(xcodebuild -version | head -n 1)"
-          echo "Available SDKs:"
-          xcodebuild -showsdks 2>/dev/null | grep -i "iphone" || true
+          VERSION=$(sed -n 's/.*MARKETING_VERSION = \([^;]*\);/\1/p' airbeep.xcodeproj/project.pbxproj | head -n 1)
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "App version: $VERSION"
 
-      - name: Clone upstream AirBeep
-        run: |
-          git clone --depth 1 --branch "${{ inputs.ref }}" \
-            https://github.com/LinkPass888/AirBeep.git source
-          cd source
-          echo "Checked out: $(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)"
-          ls -la
+          # 门禁 1：版本号判断必须已放宽到 >= 18
+          grep -q 'majorVersion >= 18' airbeep/SystemCompatibility.swift \
+            || { echo "::error::iOS18 gate patch missing in SystemCompatibility.swift"; exit 1; }
 
-      - name: Apply iOS 18 patch
-        run: |
-          cd source
-          python3 - <<'PYEOF'
-          import pathlib, re, sys
-
-          max_inodes = "${{ inputs.max_inodes }}".strip() or "1200000"
-          budget = "${{ inputs.budget_seconds }}".strip() or "10"
-          changed = []
-
-          # 1) 放宽系统版本门槛 26 -> 18
-          p = pathlib.Path("airbeep/SystemCompatibility.swift")
-          s = p.read_text()
-          before = s
-          s = s.replace("majorVersion >= 26", "majorVersion >= 18")
-          s = s.replace("iOS/iPadOS 26.0–27.3 RC", "iOS/iPadOS 18.0–27.3 RC")
-          if s != before:
-              p.write_text(s)
-              changed.append("SystemCompatibility.swift")
-          else:
-              print("WARN: SystemCompatibility.swift 未发生变化，字符串可能已变更", file=sys.stderr)
-
-          # 2) 扩大 inode 扫描范围并加入时间预算（对齐上游 hotd0g）
-          p = pathlib.Path("airbeep/Exploit/Hotd0gShim.m")
-          s = p.read_text()
-          old = "            for (unsigned long long inode = 1; inode <= 65536; inode++) {"
-          new = (
-              "            NSDate *started = [NSDate date];\n"
-              f"            const unsigned long long kMaxInodes = {max_inodes};\n"
-              f"            const NSTimeInterval kBudgetSeconds = {budget}.0;\n"
-              "            for (unsigned long long inode = 1; inode <= kMaxInodes; inode++) {\n"
-              "                if (-[started timeIntervalSinceNow] > kBudgetSeconds) break;"
-          )
-          if old in s:
-              s = s.replace(old, new)
-              p.write_text(s)
-              changed.append("Hotd0gShim.m (sweep widened)")
-          else:
-              print("ERROR: 未找到 Hotd0gShim.m 的扫描循环，源码结构可能已变", file=sys.stderr)
-              sys.exit(1)
-
-          # 2b) iOS 18 grant 回退：LocalStorage fid= 通道在 18.7.8 上返回
-          #     NSFileProviderErrorDomain -1005，但 bookmark 通道仍可用。
-          #     fid 失败时回退到 bookmark，iOS 26 上 fid 成功则无影响。
-          old2 = "\n".join([
-              '    if ([canonical isEqualToString:@"/private/var/mobile/Library"] ||',
-              '        [canonical hasPrefix:@"/private/var/mobile/Library/"]) {',
-              '        return hd_fid_grant(canonical);',
-              '    }',
-              '    return hd_bookmark_grant(canonical);'])
-          new2 = "\n".join([
-              '    if ([canonical isEqualToString:@"/private/var/mobile/Library"] ||',
-              '        [canonical hasPrefix:@"/private/var/mobile/Library/"]) {',
-              '        NSDictionary *fidGrant = hd_fid_grant(canonical);',
-              '        if ([fidGrant[@"ok"] boolValue]) return fidGrant;',
-              '        L(@"fid grant failed (%@); retrying via bookmark channel",',
-              '          fidGrant[@"detail"] ?: @"unknown");',
-              '        return hd_bookmark_grant(canonical);',
-              '    }',
-              '    return hd_bookmark_grant(canonical);'])
-          if old2 in s:
-              s = s.replace(old2, new2)
-              p.write_text(s)
-              changed.append("Hotd0gShim.m (bookmark fallback on fid -1005)")
-          else:
-              print("WARN: hd_grant_path 结构未匹配，bookmark 回退未应用", file=sys.stderr)
-
-          # 3) 降低部署目标，使产物可安装到 iOS 18.x
-          p = pathlib.Path("airbeep.xcodeproj/project.pbxproj")
-          s = p.read_text()
-          n = s.count("IPHONEOS_DEPLOYMENT_TARGET = 26.0;")
-          if n:
-              s = s.replace("IPHONEOS_DEPLOYMENT_TARGET = 26.0;",
-                            "IPHONEOS_DEPLOYMENT_TARGET = 18.0;")
-              p.write_text(s)
-              changed.append(f"project.pbxproj ({n} deployment targets)")
-          else:
-              print("WARN: 未找到部署目标 26.0", file=sys.stderr)
-
-          # 4) 同步版本描述字符串
-          for loc in ("airbeep/zh-Hans.lproj/Localizable.strings",
-                      "airbeep/en.lproj/Localizable.strings"):
-              p = pathlib.Path(loc)
-              if not p.exists():
-                  continue
-              s = p.read_text()
-              if "iOS/iPadOS 26.0–27.3 RC" in s:
-                  p.write_text(s.replace("iOS/iPadOS 26.0–27.3 RC",
-                                         "iOS/iPadOS 18.0–27.3 RC"))
-                  changed.append(loc)
-
-          print("\n=== 已修改 ===")
-          for c in changed:
-              print(" -", c)
-          if not changed:
-              sys.exit("ERROR: 没有任何文件被修改，补丁未生效")
-          PYEOF
-
-      - name: Verify patch
-        run: |
-          cd source
-          echo "=== 版本门槛 ==="
-          grep -n "majorVersion >=" airbeep/SystemCompatibility.swift
-          echo "=== 扫描上限 ==="
-          grep -n "kMaxInodes\|kBudgetSeconds" airbeep/Exploit/Hotd0gShim.m
-          echo "=== bookmark 回退（fid -1005）==="
-          grep -n "retrying via bookmark channel" airbeep/Exploit/Hotd0gShim.m
-          if ! grep -q "retrying via bookmark channel" airbeep/Exploit/Hotd0gShim.m; then
-            echo "ERROR: bookmark 回退补丁未应用" >&2
-            exit 1
+          # 门禁 2：4 处 deployment target 必须都是 18.0
+          DT=$(sed -n 's/.*IPHONEOS_DEPLOYMENT_TARGET = \([^;]*\);/\1/p' airbeep.xcodeproj/project.pbxproj | sort -u)
+          echo "Deployment targets: $DT"
+          if [ "$DT" != "18.0" ]; then
+            echo "::error::expected IPHONEOS_DEPLOYMENT_TARGET=18.0, got: $DT"; exit 1
           fi
-          echo "=== 部署目标 ==="
-          grep -c "IPHONEOS_DEPLOYMENT_TARGET = 18.0;" airbeep.xcodeproj/project.pbxproj
-          echo "=== 确认无残留 26.0 门槛 ==="
-          if grep -q "majorVersion >= 26" airbeep/SystemCompatibility.swift; then
-            echo "ERROR: 版本门槛仍是 26" >&2
-            exit 1
-          fi
-          if grep -q "inode <= 65536" airbeep/Exploit/Hotd0gShim.m; then
-            echo "ERROR: 扫描上限仍是 65536" >&2
-            exit 1
-          fi
-          echo "OK: 补丁已生效"
 
-      - name: Select newest Xcode
-        run: |
-          # 官方要求 Xcode 27+；runner 上通常只有一个版本，直接沿用默认
-          sudo xcode-select -switch /Applications/Xcode.app 2>/dev/null || true
-          xcodebuild -version
+          # 校验 Bundle ID 未被改动（签名时必须保持一致）
+          BID=$(sed -n 's/.*PRODUCT_BUNDLE_IDENTIFIER = \([^;]*\);/\1/p' airbeep.xcodeproj/project.pbxproj | head -n 1)
+          echo "Bundle ID: $BID"
+          if [ "$BID" != "com.linkpass888.airbeep" ]; then
+            echo "::error::unexpected Bundle ID: $BID"; exit 1
+          fi
 
       - name: Build unsigned archive
         run: |
-          cd source
-          VERSION=$(sed -n 's/.*MARKETING_VERSION = \([^;]*\);/\1/p' \
-            airbeep.xcodeproj/project.pbxproj | head -n 1)
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Building version $VERSION"
-
           xcodebuild archive \
             -project airbeep.xcodeproj \
             -scheme airbeep \
@@ -198,32 +75,65 @@ jobs:
             -archivePath "$RUNNER_TEMP/airbeep.xcarchive" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            | tee build.log | tail -40
+            CODE_SIGNING_ALLOWED=NO
 
       - name: Package unsigned IPA
         run: |
-          cd source
           mkdir -p "$RUNNER_TEMP/Payload"
-          cp -R "$RUNNER_TEMP/airbeep.xcarchive/Products/Applications/airbeep.app" \
+          cp -R \
+            "$RUNNER_TEMP/airbeep.xcarchive/Products/Applications/airbeep.app" \
             "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
-          zip -qry "airbeep-v${VERSION}-ios18-unsigned.ipa" Payload
-          ls -la "airbeep-v${VERSION}-ios18-unsigned.ipa"
+          zip -qry "AirBeep-v${VERSION}-ios18-unsigned.ipa" Payload
+          echo "IPA_NAME=AirBeep-v${VERSION}-ios18-unsigned.ipa" >> "$GITHUB_ENV"
+          echo "IPA_PATH=$RUNNER_TEMP/AirBeep-v${VERSION}-ios18-unsigned.ipa" >> "$GITHUB_ENV"
+          ls -lh "AirBeep-v${VERSION}-ios18-unsigned.ipa"
 
-      - name: Upload IPA
+      - name: Verify built IPA
+        run: |
+          set -e
+          rm -rf "$RUNNER_TEMP/verify"
+          mkdir -p "$RUNNER_TEMP/verify"
+          unzip -q "$IPA_PATH" -d "$RUNNER_TEMP/verify"
+          APP="$RUNNER_TEMP/verify/Payload/airbeep.app"
+          test -d "$APP" || { echo "::error::airbeep.app missing in IPA"; exit 1; }
+
+          python3 -c '
+          import plistlib, sys
+          p = plistlib.load(open(sys.argv[1], "rb"))
+          print("CFBundleIdentifier =", p.get("CFBundleIdentifier"))
+          print("CFBundleShortVersionString =", p.get("CFBundleShortVersionString"))
+          print("MinimumOSVersion =", p.get("MinimumOSVersion"))
+          assert p.get("CFBundleIdentifier") == "com.linkpass888.airbeep", "Bundle ID mismatch"
+          assert p.get("MinimumOSVersion") == "18.0", "MinimumOSVersion is not 18.0"
+          ' "$APP/Info.plist"
+
+          strings "$APP/airbeep" | grep -q 'UF_IMMUTABLE' \
+            && echo "lock code (UF_IMMUTABLE): PRESENT" \
+            || { echo "::error::lock code UF_IMMUTABLE not found in binary"; exit 1; }
+          strings "$APP/airbeep" | grep -q 'com.apple.siri.VoiceShortcuts.xpc' \
+            && echo "hotd0g XPC channel: PRESENT" \
+            || echo "::warning::hotd0g XPC string not found"
+
+          echo "file count in app: $(find "$APP" -type f | wc -l | tr -d ' ')"
+
+      - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: airbeep-v${{ env.VERSION }}-ios18-unsigned
-          path: ${{ runner.temp }}/airbeep-v${{ env.VERSION }}-ios18-unsigned.ipa
+          name: AirBeep-v${{ env.VERSION }}-ios18-unsigned
+          path: ${{ env.IPA_PATH }}
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
         with:
-          name: build-log
-          path: source/build.log
-          if-no-files-found: ignore
-          retention-days: 7
+          tag_name: ${{ github.ref_name }}
+          name: AirBeep ${{ github.ref_name }} (iOS18 patch)
+          body: |
+            iOS18 门禁补丁版（majorVersion >= 18 / deployment target 18.0）。
+            纯 hotd0g 直写通道，含 chflags(UF_IMMUTABLE) 锁定能力。
+            需自签安装，Bundle ID 保持 com.linkpass888.airbeep。
+          files: ${{ env.IPA_PATH }}
+          fail_on_unmatched_files: true
